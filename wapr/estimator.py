@@ -968,7 +968,8 @@ class WAPREstimator:
             self._frame_pose_warmed = True
         return time.perf_counter() - started
 
-    def estimate_one_category_one_instance(self, rgb, depth_m, K, mesh, diameter_m, bbox_xywh=None, mask=None, n_view=None, n_inplane=None):
+    def estimate_one_category_one_instance(self, rgb, depth_m, K, mesh, diameter_m, bbox_xywh=None, mask=None,
+                                           n_view=None, n_inplane=None, score_top_k=0):
         """
         # 6D pose of one category and one instance.
 
@@ -1001,6 +1002,7 @@ class WAPREstimator:
             - R: float32 (3, 3).
             - t_m: float32 (3,) meters.
             - score_6d: a Python float, (100 - max between_group) / 200. A larger between_group lowers it.
+            - score_top_k: optionally include the top K candidates and their rendered/observed WBPS crops, ordered by within_group. The default 0 leaves the return unchanged.
 
         ---
 
@@ -1035,6 +1037,7 @@ class WAPREstimator:
             - R: float32 (3, 3)。
             - t_m: float32 (3,)，米。
             - score_6d: Python float，即 (100 - between_group 的最大值) / 200。between_group 越大，这个值越小。
+            - score_top_k: 可选地返回 within_group 排名前 K 的候选及 WBPS 渲染/观测裁剪。默认 0，不改变原有返回结构。
 
 """
         # One object is one independent group in the same GPU batch implementation.
@@ -1044,10 +1047,11 @@ class WAPREstimator:
         instances = [{"mesh": mesh, "diameter_m": diameter_m,
                       "bbox_xywh": bbox_xywh, "mask": mask}]
         return self.estimate_many_categories_many_instances(
-            rgb, depth_m, K, instances, n_view=n_view, n_inplane=n_inplane,
+            rgb, depth_m, K, instances, n_view=n_view, n_inplane=n_inplane, score_top_k=score_top_k,
         )[0]
 
-    def estimate_many_categories_many_instances(self, rgb, depth_m, K, instances, n_view=None, n_inplane=None):
+    def estimate_many_categories_many_instances(self, rgb, depth_m, K, instances, n_view=None, n_inplane=None,
+                                                score_top_k=0):
         """
         # 6D pose of many categories and many instances.
 
@@ -1074,6 +1078,8 @@ class WAPREstimator:
             A non-positive translation depth raises RuntimeError.
 
             Each result has pose_4x4, R, t_m, and score_6d, in the same order as instances.
+
+            score_top_k defaults to 0 and leaves the result unchanged. A positive value also returns score_candidates: candidate IDs, per-candidate within_group/between_group scores, original-frame poses, and WBPS rendered/observed crops, ordered by descending within_group.
 
             The shapes match estimate_one_category_one_instance.
 
@@ -1118,6 +1124,8 @@ class WAPREstimator:
 """
         if len(instances) == 0:
             return []
+        if type(score_top_k) is not int or score_top_k < 0:
+            raise ValueError("score_top_k must be a nonnegative integer")
         rgb = _rgb_u8(rgb)
         depth = np.asarray(depth_m, dtype=np.float32)
         if depth.ndim == 3:
@@ -1228,15 +1236,37 @@ class WAPREstimator:
             selected = poses.reshape(count, group, 4, 4)[torch.arange(count, device=self.device), best]
             selected = selected.detach().float().cpu().numpy()
             scores = ((100.0 - between_group.max(dim=1).values) / 200.0).detach().float().cpu().numpy()
+            if score_top_k:
+                within_cpu = within_group.detach().float().cpu().numpy()
+                between_cpu = between_group.detach().float().cpu().numpy()
+                candidate_order = np.argsort(-within_cpu, axis=1, kind="stable")[:, :min(score_top_k, group)]
+                candidate_index_t = torch.as_tensor(candidate_order, device=poses.device, dtype=torch.long)
+                candidate_batch_t = torch.arange(count, device=poses.device)[:, None]
+                candidate_poses = poses.reshape(count, group, 4, 4)[candidate_batch_t, candidate_index_t]
+                score_A_rows = score_A.reshape(count, group, *score_A.shape[1:])[candidate_batch_t, candidate_index_t]
+                score_B_rows = score_B.reshape(count, group, *score_B.shape[1:])[candidate_batch_t, candidate_index_t]
+                selected_candidates = {
+                    "candidate_ids": candidate_order.astype(np.int32),
+                    "within_group": np.take_along_axis(within_cpu, candidate_order, axis=1),
+                    "between_group": np.take_along_axis(between_cpu, candidate_order, axis=1),
+                    "pose_4x4": candidate_poses.detach().float().cpu().numpy(),
+                    "score_A": score_A_rows.detach().float().cpu().numpy(),
+                    "score_B": score_B_rows.detach().float().cpu().numpy(),
+                }
             # CPU record assembly only; all rendering and inference have finished.
             # 此处只整理 CPU 记录；所有渲染与网络推理已完成。
-            for pose, score_6d in zip(selected, scores):
-                results.append({
+            for index, (pose, score_6d) in enumerate(zip(selected, scores)):
+                result = {
                     "pose_4x4": pose,
                     "score_6d": float(score_6d),
                     "R": pose[:3, :3].copy(),
                     "t_m": pose[:3, 3].copy(),
-                })
+                }
+                if score_top_k:
+                    result["score_candidates"] = {
+                        name: values[index] for name, values in selected_candidates.items()
+                    }
+                results.append(result)
         return results
 
     def _require_engine_group(self, view_count, inplane_count):
