@@ -1,0 +1,11 @@
+.git
+.venv
+results
+tools
+examples
+assets
+wheel_build
+cache
+outputs
+__pycache__
+*.py[cod]
